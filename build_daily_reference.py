@@ -387,5 +387,98 @@ for method, score_column in [
         f"recall={recall:.4%}, average precision={average_precision:.6f}"
     )
 
+m6_top_ten = select_daily_top_k(
+    test_scored, "max_error_second", inspection_budget
+)
+m6_hit_dates = m6_top_ten.loc[
+    m6_top_ten["failure_on_d1"].eq(True), "score_date"
+]
+
+if m6_hit_dates.empty:
+    raise ValueError("No held-out date has a baseline hit in its top ten")
+
+m6_score_date = m6_hit_dates.min()
+m6_day = test_scored.loc[
+    test_scored["score_date"].eq(m6_score_date)
+].copy()
+
+m6_day = m6_day.sort_values(
+    ["score_date", "max_error_second", "mw_connection_no"],
+    ascending=[True, False, True],
+).reset_index(drop=True)
+
+m6_day["forecast_date"] = (
+    pd.to_datetime(m6_day["score_date"]) + pd.Timedelta(days=1)
+)
+m6_day["baseline_rank"] = range(1, len(m6_day) + 1)
+
+m6_columns = [
+    "mw_connection_no",
+    "score_date",
+    "forecast_date",
+    "baseline_rank",
+    "max_error_second",
+    "observed_rows",
+    "prev_day_max_error_second",
+    "error_second_change_1d",
+    "days_with_kpi_3d",
+    "avg_max_error_second_3d",
+]
+m6_reference = m6_day[m6_columns]
+m6_reference.to_csv(
+    "fixtures/m6_offline_reference.tsv",
+    sep="\t",
+    index=False,
+)
+
+print("\nM6 · Held-out offline queue")
+print(f"Scoring date: {pd.Timestamp(m6_score_date).date()}")
+print(f"Forecast date: {pd.Timestamp(m6_score_date).date() + pd.Timedelta(days=1)}")
+print(f"Eligible candidates: {len(m6_reference)}")
+print(
+    m6_reference.head(10)[
+        ["baseline_rank", "mw_connection_no", "max_error_second"]
+    ].to_string(index=False)
+)
+
+m6_outcomes = m6_reference[["mw_connection_no", "score_date"]].merge(
+    reference[
+        ["mw_connection_no", "score_date", "outcome_date", "failure_on_d1"]
+    ],
+    on=["mw_connection_no", "score_date"],
+    how="left",
+    validate="one_to_one",
+)
+
+unknown_outcomes = int(m6_outcomes["failure_on_d1"].isna().sum())
+m6_outcomes = m6_outcomes.dropna(subset=["failure_on_d1"]).copy()
+m6_outcomes["failure_on_d1"] = m6_outcomes["failure_on_d1"].astype("int8")
+m6_outcomes["document_id"] = (
+    m6_outcomes["mw_connection_no"].astype(str)
+    + "|"
+    + m6_outcomes["score_date"].dt.strftime("%Y-%m-%d")
+    + "|recent-error-baseline-v1"
+)
+m6_outcomes = m6_outcomes[
+    [
+        "document_id",
+        "mw_connection_no",
+        "score_date",
+        "outcome_date",
+        "failure_on_d1",
+    ]
+]
+
+outcomes_path = Path("fixtures/m6_observed_outcomes.tsv")
+outcomes_path.parent.mkdir(parents=True, exist_ok=True)
+m6_outcomes.to_csv(outcomes_path, sep="\t", index=False)
+
+print(f"M6 · Known outcomes exported: {len(m6_outcomes)}")
+print(f"M6 · Unknown outcomes omitted: {unknown_outcomes}")
+print(f"M6 · Failures in exported outcomes: {m6_outcomes['failure_on_d1'].sum()}")
+print(f"M6 · Saved observed outcomes to {outcomes_path}")
+
+print("Saved outcome-free reference to fixtures/m6_offline_reference.tsv")
+
 print("\nReplay fixture")
 print(f"Saved {len(fixture)} scoring rows to {fixture_path}")

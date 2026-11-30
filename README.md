@@ -62,6 +62,52 @@ were rare among known outcomes (389 of 464,461, or about 0.084%), and unknown
 outcomes among selected candidates were not counted as either hits or false
 alarms.
 
+## M6 · Score and review
+
+M6 replays one held-out scoring date through Kafka and Flink, scores the
+resulting features in Python, and reviews the forecast in Elasticsearch and
+Kibana.
+
+### Held-out replay
+
+- Scoring date: 2020-02-03
+- Forecast date: 2020-02-04
+- Eligible candidates: 1,356
+- Scorer: `recent-error-baseline-v1`, using `max_error_second`
+- Flink features matched the pandas reference for all 1,356 candidates, and
+  the full ranking matched.
+- The logistic regression remains a comparison. The M5 backtest gave the
+  recent-error baseline a small average-precision edge; it did not establish
+  that logistic regression was superior.
+
+### Outcome reveal and replay safety
+
+Forecasts are indexed in `backhaul-forecasts-v1` with deterministic document
+IDs. Before revealing outcomes, the 1,356 pending forecasts were copied to
+`backhaul-forecasts-pre-outcome-v1`, then the archive index was write-blocked.
+
+The outcome file contains 1,355 known labels: one failure and 1,354
+non-failures. One candidate outcome was unknown and remains pending. The
+failure was connection `345,899`, ranked first.
+
+Replaying the same feature range kept the forecast index at 1,356 documents.
+The indexer updates forecast fields on existing IDs and uses `pending` only
+when inserting a missing document, preserving outcomes already recorded.
+
+### Kibana review
+
+Saved Discover sessions:
+
+- `M6 Inspection Queue — 2020-02-04 — Pre-outcome`
+- `M6 Outcome Review — 2020-02-04`
+- `M6 Link Review — 345,899 — 2020-02-04`
+
+The link review shows the forecast, recent feature values, and recorded
+outcome for connection `345,899`. The indexed demo covers one scoring date;
+it is a link-level review with recent-feature context, not a multi-date
+forecast timeline.
+
+
 ## Repository guide
 
 | File | Purpose |
@@ -74,7 +120,18 @@ alarms.
 | [Flink session SQL](sql/fixture_session.sql) | Define the bounded Kafka source and feature views |
 | [Flink feature publisher](sql/publish_fixture_features.sql) | Publish scoring features to Kafka |
 | [Feature verification](verify_fixture_features.py) | Compare the published records with the pandas fixture |
-
+| `compose.yaml` | Runs the local Elasticsearch and Kibana services. |
+| `prepare_m6_replay.py` | Prepares the held-out raw events and publishes them to Kafka. |
+| `sql/m6_read.sql` | Reads and checks the held-out raw events in Flink. |
+| `sql/m6_features.sql` | Builds and publishes the held-out Flink features. |
+| `sql/m6_feature_read.sql` | Reads the published M6 feature rows. |
+| `verify_m6_features.py` | Compares Flink features and ranking with the pandas reference. |
+| `score_features.py` | Scores Flink feature rows and writes outcome-free forecasts. |
+| `index_m6_forecasts.py` | Upserts forecasts into Elasticsearch using deterministic IDs. |
+| `record_m6_outcomes.py` | Adds known outcomes to existing forecast documents. |
+| `review_m6_outcomes.py` | Checks the ranked queue against its separately stored outcomes. |
+| `fixtures/m6_offline_reference.tsv` | Outcome-free held-out queue used for parity checks. |
+| `fixtures/m6_observed_outcomes.tsv` | Known outcomes kept separate for the post-forecast reveal. |
 ## Data attribution
 
 The dataset was introduced by Semih Aktaş, Hande Alemdar, and Salih Ergüt in *Towards 5G and beyond radio link diagnosis: Radio link failure prediction by using historical weather, link parameters*, Computers & Electrical Engineering, 2022. [Paper DOI](https://doi.org/10.1016/j.compeleceng.2022.107742)
