@@ -4,7 +4,7 @@
 
 At the end of each day, a network operations engineer can inspect only a limited number of microwave backhaul links. This project asks which links to prioritize for inspection because they are at risk of a recorded radio-link failure on the following calendar day.
 
-**Project status — 23 November 2026.** The historical replay and feature pipeline are working. Python publishes daily observations to Kafka, Flink SQL calculates features and publishes them to a second topic, and a Python consumer verifies those features against an independent pandas reference. The next milestone is a chronological backtest comparing an engineering baseline with logistic regression. Model performance and the Elasticsearch/Kibana demo are still to come.
+**Project status — 30 November 2026.** The M5 chronological backtest and M6 held-out replay are complete. M7 is packaging the work for a reproducible portfolio release.
 
 ## Data and prediction target
 
@@ -35,11 +35,11 @@ The fixture also tests what a gap means in practice. Connection `1,338,999` was 
 
 Across two replay runs, Flink read 17 Kafka records and retained 9 distinct events. The bounded calculation kept an 18 March observation that arrived after the 25 March observation and assigned it to the correct calendar window. All four published feature records matched pandas.
 
-## Planned evaluation and demo
+## Evaluation and M6 demo
 
-The backtest will compare a recent-error engineering ranking with logistic regression under the same daily inspection budget. Training uses 2019 outcome dates, validation uses January through June 2020, and the final holdout uses July through December 2020. The first evaluation step is to measure the daily training pool and choose an inspection budget.
+The M5 chronological backtest trains on 2019 outcomes and evaluates on 2020 outcomes (1 January–26 December, across 361 scoring dates). At an inspection budget of 10 links per day, the recent-error baseline and logistic regression each captured 4 of 389 eligible known failures. The rule-based baseline had slightly higher average precision (0.001082 versus 0.000881), while both methods captured few failures.
 
-The comparison will report how many recorded failures each queue captures, how many inspections have clear outcomes, and how many outcomes are unknown. The planned Elasticsearch and Kibana demo will show the queue as it stood at the end of D and reveal the recorded outcomes when the replay reaches D+1.
+The M6 queue uses the rule-based `recent-error-baseline-v1`, which ranks links by `max_error_second`; logistic regression remains a comparison. Its replay uses scoring date 2020-02-03 and forecast date 2020-02-04. We selected this historical date retrospectively after checking outcomes, so it demonstrates the end-to-end queue and outcome-reveal workflow. The chronological M5 backtest is the stronger evidence for comparing the methods.
 
 ### M5 chronological backtest
 
@@ -80,6 +80,51 @@ Kibana.
   recent-error baseline a small average-precision edge; it did not establish
   that logistic regression was superior.
 
+### Reproduce the M6 ranking and review
+
+The verified M6 run scores 1,356 eligible candidates for 2020-02-04 using KPI data through 2020-02-03. It reads raw records from `backhaul-m6-kpis` partition 0, offsets `[0, 4064)`, and feature records from `backhaul-m6-features` partition 0, offsets `[0, 1356)`.
+
+#### Fresh isolated replay recipe
+
+> **Separate fresh setup only.** This recipe is for a separate broker with empty, single-partition `backhaul-m6-kpis` and `backhaul-m6-features` topics. The scripts use fixed offset ranges, and publishing appends records. Do not run this recipe against a broker that already contains M6 data. For an existing broker, use the previously verified results.
+
+Follow [local setup](docs/local-setup.md) and make sure the Region A archive is available at the path expected by `prepare_m6_replay.py`. From the project root, preview the selected replay:
+
+```bash
+python prepare_m6_replay.py
+```
+
+Only on the separate fresh setup described above, publish the input batch once:
+
+```bash
+python prepare_m6_replay.py --publish
+```
+
+In the connector-enabled Flink SQL Client, execute `sql/m6_read.sql`, `sql/m6_features.sql`, and `sql/m6_feature_read.sql` in that order. The first file checks the bounded raw input, the second builds and publishes the features, and the third reads the resulting feature batch.
+
+Compare the 1,356 Flink feature rows and their full ranking against the pandas reference, then write the outcome-free forecasts:
+
+```bash
+python verify_m6_features.py
+python score_features.py
+```
+
+Start Elasticsearch and Kibana, then index the forecasts:
+
+```bash
+docker compose up -d
+python index_m6_forecasts.py
+```
+
+Review the pre-outcome queue in Kibana before revealing labels. Then reconcile the outcomes:
+
+```bash
+python record_m6_outcomes.py
+python review_m6_outcomes.py
+```
+
+The completed one-date replay matched all 1,356 feature rows and the full baseline ranking against pandas. The top-ten queue captured its only known failure at rank 1. Because the full candidate set contains one unknown outcome, the queue contains at least eight known non-failures (false alarms); the unknown remains unclassified. This date has no known missed failure.
+
 ### Outcome reveal and replay safety
 
 Forecasts are indexed in `backhaul-forecasts-v1` with deterministic document
@@ -107,6 +152,13 @@ outcome for connection `345,899`. The indexed demo covers one scoring date;
 it is a link-level review with recent-feature context, not a multi-date
 forecast timeline.
 
+## Limitations
+
+- The 2020 holdout contains 389 failures among 464,461 known eligible outcomes (about 0.084%). At ten inspections per day, the baseline captured four of those failures; its precision was 0.1135% and recall was 1.0283%. The ranking comparison therefore shows a small baseline advantage over logistic regression, not strong operational performance.
+- The M6 date was selected retrospectively after checking outcomes. It demonstrates the pipeline and review workflow; the M5 chronological holdout is the stronger evidence for comparing ranking methods.
+- The KPI records are daily summaries. The pipeline assumes a day-D record is available at the close of D; the underlying collection interval is not specified in the published data.
+- The project evaluates recorded failure labels. It does not estimate prevented downtime or maintenance savings because intervention records are unavailable.
+
 
 ## Repository guide
 
@@ -120,18 +172,19 @@ forecast timeline.
 | [Flink session SQL](sql/fixture_session.sql) | Define the bounded Kafka source and feature views |
 | [Flink feature publisher](sql/publish_fixture_features.sql) | Publish scoring features to Kafka |
 | [Feature verification](verify_fixture_features.py) | Compare the published records with the pandas fixture |
-| `compose.yaml` | Runs the local Elasticsearch and Kibana services. |
-| `prepare_m6_replay.py` | Prepares the held-out raw events and publishes them to Kafka. |
-| `sql/m6_read.sql` | Reads and checks the held-out raw events in Flink. |
-| `sql/m6_features.sql` | Builds and publishes the held-out Flink features. |
-| `sql/m6_feature_read.sql` | Reads the published M6 feature rows. |
-| `verify_m6_features.py` | Compares Flink features and ranking with the pandas reference. |
-| `score_features.py` | Scores Flink feature rows and writes outcome-free forecasts. |
-| `index_m6_forecasts.py` | Upserts forecasts into Elasticsearch using deterministic IDs. |
-| `record_m6_outcomes.py` | Adds known outcomes to existing forecast documents. |
-| `review_m6_outcomes.py` | Checks the ranked queue against its separately stored outcomes. |
-| `fixtures/m6_offline_reference.tsv` | Outcome-free held-out queue used for parity checks. |
-| `fixtures/m6_observed_outcomes.tsv` | Known outcomes kept separate for the post-forecast reveal. |
+| [`compose.yaml`](compose.yaml) | Runs the local Elasticsearch and Kibana services. |
+| [M6 replay preparation](prepare_m6_replay.py) | Prepares held-out raw events and, when explicitly requested, publishes them to Kafka. |
+| [M6 raw-event check](sql/m6_read.sql) | Reads and checks the bounded held-out raw events in Flink. |
+| [M6 feature job](sql/m6_features.sql) | Builds and publishes the held-out Flink features. |
+| [M6 feature readback](sql/m6_feature_read.sql) | Reads the published M6 feature rows. |
+| [M6 parity check](verify_m6_features.py) | Compares Flink features and ranking with the pandas reference. |
+| [M6 scorer](score_features.py) | Scores Flink feature rows and writes outcome-free forecasts. |
+| [M6 forecast indexer](index_m6_forecasts.py) | Upserts forecasts into Elasticsearch using deterministic IDs. |
+| [M6 outcome recorder](record_m6_outcomes.py) | Adds known outcomes to existing forecast documents. |
+| [M6 outcome review](review_m6_outcomes.py) | Checks the ranked queue against its separately stored outcomes. |
+| [`fixtures/m6_offline_reference.tsv`](fixtures/m6_offline_reference.tsv) | Outcome-free held-out queue used for parity checks. |
+| [`fixtures/m6_observed_outcomes.tsv`](fixtures/m6_observed_outcomes.tsv) | Known outcomes kept separate for the post-forecast reveal. |
+
 ## Data attribution
 
 The dataset was introduced by Semih Aktaş, Hande Alemdar, and Salih Ergüt in *Towards 5G and beyond radio link diagnosis: Radio link failure prediction by using historical weather, link parameters*, Computers & Electrical Engineering, 2022. [Paper DOI](https://doi.org/10.1016/j.compeleceng.2022.107742)
